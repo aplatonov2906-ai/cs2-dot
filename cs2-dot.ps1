@@ -61,6 +61,18 @@ namespace Cs2Dot
         public static extern uint GetDpiForSystem();
         [DllImport("user32.dll")]
         public static extern bool DestroyIcon(IntPtr hIcon);
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc,
+            WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+        [DllImport("user32.dll")]
+        public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+        public delegate void WinEventDelegate(IntPtr hook, uint evt, IntPtr hwnd,
+            int idObject, int idChild, uint thread, uint time);
+
+        public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
 
         public const int WS_EX_LAYERED = 0x00080000;
         public const int WS_EX_TRANSPARENT = 0x00000020;
@@ -409,6 +421,9 @@ namespace Cs2Dot
         private Timer topTimer, saveTimer;
         private NotifyIcon tray;
         private IntPtr trayIconHandle = IntPtr.Zero;
+        private IntPtr winEventHook = IntPtr.Zero;
+        private Native.WinEventDelegate winEventProc;
+        private int reassertBurst = 0;
 
         public SettingsForm(Config config, string path, OverlayForm ov)
         {
@@ -531,9 +546,16 @@ namespace Cs2Dot
             t.Controls.Add(buttons);
             t.SetColumnSpan(buttons, 2);
 
+            // Игра в полноэкранном оконном режиме поднимает своё окно в topmost-полосу,
+            // перекрывая точку. Возвращаем её наверх по таймеру и дополнительной
+            // серией повторов сразу после каждой смены активного окна.
             topTimer = new Timer();
-            topTimer.Interval = 1000;
-            topTimer.Tick += delegate { overlay.ForceTopMost(); };
+            topTimer.Interval = 250;
+            topTimer.Tick += delegate
+            {
+                overlay.ForceTopMost();
+                if (reassertBurst > 0) reassertBurst--;
+            };
             topTimer.Start();
 
             saveTimer = new Timer();
@@ -723,6 +745,17 @@ namespace Cs2Dot
             base.OnHandleCreated(e);
             Native.RegisterHotKey(Handle, HK_TOGGLE, Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT, 0x48);
             Native.RegisterHotKey(Handle, HK_PANEL, Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT, 0x50);
+
+            winEventProc = new Native.WinEventDelegate(OnForegroundChanged);
+            winEventHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND,
+                IntPtr.Zero, winEventProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+        }
+
+        private void OnForegroundChanged(IntPtr hook, uint evt, IntPtr hwnd,
+            int idObject, int idChild, uint thread, uint time)
+        {
+            reassertBurst = 12;
+            overlay.ForceTopMost();
         }
 
         protected override void WndProc(ref Message m)
@@ -750,6 +783,7 @@ namespace Cs2Dot
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             cfg.Save(cfgPath);
+            if (winEventHook != IntPtr.Zero) { try { Native.UnhookWinEvent(winEventHook); } catch { } }
             try { Native.UnregisterHotKey(Handle, HK_TOGGLE); } catch { }
             try { Native.UnregisterHotKey(Handle, HK_PANEL); } catch { }
             if (topTimer != null) topTimer.Stop();
